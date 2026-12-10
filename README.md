@@ -60,7 +60,6 @@ The pipeline expects a sample-by-taxon count table containing physical well coor
 ---
 
 ## Core Functions
-## Core Functions
 
 1. **`detect_plate_splash(plate_input, cfg)`**
    * **What it does:** Runs the end-to-end spatial splash detection workflow on a single plate.
