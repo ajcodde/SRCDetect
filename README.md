@@ -1,6 +1,6 @@
 # SRCDetect: Spatially-Resolved Cross-Well Contamination Detection
 
-**SRCDetect** (pronounced: source detect)is an R-based quality-control pipeline that detects well-to-well cross-contamination ("splash") in multi-well plate sequencing assays (96- or 384-well plates) at single-well and single-taxon resolution—without requiring negative control wells.
+**SRCDetect** (pronounced: source detect) is an R-based quality-control pipeline that detects well-to-well cross-contamination ("splash") in multi-well plate sequencing assays (96- or 384-well plates) at single-well and single-taxon resolution—without requiring negative control wells.
 
 By combining **Global Moran’s *I*** spatial autocorrelation (under Queen's contiguity) with an **exponential Euclidean distance-decay model** radiating outward from high-abundance source epicenters, `SRCDetect` pinpoints both contaminated recipient wells and their causal contaminant taxa.
 
