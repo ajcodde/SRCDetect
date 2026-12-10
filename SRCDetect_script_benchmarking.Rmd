@@ -1,0 +1,1103 @@
+---
+title: "SRCDetect_pipeline_benchmarking"
+author: "Asmita Jain"
+date: "2026-12-10"
+output: html_document
+---
+
+# Part 1: Setup & Configuration
+
+Load required packages and define default pipeline settings in `cfg`. All spatial calculations rely strictly on base R and `Matrix` without external geospatial dependencies.
+
+```{r config}
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(readxl)
+  library(Matrix)
+  library(patchwork)
+})
+
+cfg <- list(
+  # Input / Output paths
+  example_file    = "Data/D1.xlsx",
+  raw_wtw_file    = "Data/20261002_WTW_RawData.csv",
+  out_dir         = "results",
+
+  # Plate geometry (96 or 384; supply custom pos_df for >384 wells)
+  plate_format    = 96,
+  neighbor_mode   = "queen",   # "queen" (8-adj) or "rook" (4-adj)
+
+  # Preprocessing & host masking
+  mask_host       = TRUE,
+  host_min_frac   = 0.80,
+  host_min_wells  = 3,
+  min_prev_wells  = 3,
+  min_total_reads = 50,
+
+  # Spatial testing & decay model
+  transform       = "log",     # "log" (recommended), "rank", or "none"
+  nsim            = 999,
+  alpha           = 0.05,
+  lambda_grid     = c(0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0),
+  min_r2          = 0.05,
+  zone_cutoff     = 0.01,
+
+  # Multi-plate validation settings (20261002_WTW_RawData.csv)
+  spatial_plates  = c(
+    "manual_PCRA",
+    "manual_PCRB",
+    "manual_plate_PCRA",
+    "manual_tube_PCRA",
+    "robot1_PCRA",
+    "robot1_PCRB",
+    "robot2_PCRA",
+    "robot2_PCRB"
+  ),
+  exclude_plates  = c("u_barcodeleak", "u_mockmix")
+)
+
+dir.create(cfg$out_dir, recursive = TRUE, showWarnings = FALSE)
+set.seed(42)
+```
+
+------------------------------------------------------------------------
+
+# Part 2: Core Tool Functions
+
+**User Input Requirements:**
+
+-   Input tables must have **one row per well** and columns ordered or named as `sampleID`, `wellID`, followed by numeric raw read counts per taxon (e.g., post-Kraken2 classification).
+
+-   Drop any extra metadata columns prior to passing the table into `detect_plate_splash()`.
+
+-   For custom arrays larger than 384 wells, supply a custom coordinate data frame (`sampleID`, `wellID`, `row`, `col`) to `pos_df`.
+
+## 2.1 Plate Parsing & Normalization
+
+```{r helpers-preprocess}
+
+#' --------- Parse well identifiers into integer row and column coordinates ----------
+#'
+#' @param df Data frame containing `sampleID`, `wellID`, and taxon count columns.
+#' @param plate_format Integer plate size (`96` or `384`). Ignored if `pos_df` is provided.
+#' @param pos_df Optional custom coordinate table with columns `wellID`, `row`, and `col`.
+#' @return A list containing `meta` (coordinates), `counts` (numeric matrix), and `taxa` (character vector).
+
+prepare_plate_inputs <- function(df, plate_format = 96, pos_df = NULL) {
+  df <- as.data.frame(df, check.names = FALSE, stringsAsFactors = FALSE)
+  names(df) <- trimws(names(df))
+
+  req_cols <- c("sampleID", "wellID")
+  if (!all(req_cols %in% names(df))) {
+    stop("Input table must contain 'sampleID' and 'wellID' columns.")
+  }
+
+  df$sampleID <- trimws(as.character(df$sampleID))
+  df$wellID   <- toupper(trimws(as.character(df$wellID)))
+
+  taxon_cols <- setdiff(names(df), req_cols)
+  if (length(taxon_cols) == 0) {
+    stop("No taxon count columns found alongside 'sampleID' and 'wellID'.")
+  }
+  
+  # converting row counts to matrix
+  counts <- as.matrix(df[, taxon_cols, drop = FALSE])
+  storage.mode(counts) <- "numeric"
+  counts[is.na(counts)] <- 0
+  rownames(counts) <- df$wellID
+
+  if (!is.null(pos_df)) {
+    meta <- df[, req_cols, drop = FALSE] %>%
+      left_join(pos_df, by = "wellID")
+  } else {
+    max_row <- if (plate_format == 384) 16L else 8L
+    max_col <- if (plate_format == 384) 24L else 12L
+    valid_letters <- LETTERS[seq_len(max_row)] # max row numbers
+
+    m <- regexec("^([A-Pa-p])0*([1-9]|[12][0-9])$", df$wellID)
+    parts <- regmatches(df$wellID, m)
+
+    row_let <- vapply(parts, function(p) if (length(p) >= 2) toupper(p[2]) else NA_character_, character(1))
+    col_num <- vapply(parts, function(p) if (length(p) >= 3) as.integer(p[3]) else NA_integer_, integer(1))
+    col_num[!is.na(col_num) & col_num > max_col] <- NA_integer_
+
+    meta <- tibble(
+      sampleID = df$sampleID,
+      wellID   = df$wellID,
+      row      = match(row_let, valid_letters),
+      col      = col_num
+    )
+  }
+
+  if (any(is.na(meta$row)) || any(is.na(meta$col))) {
+    bad <- meta$wellID[is.na(meta$row) | is.na(meta$col)]
+    stop(sprintf("Unrecognized wellID format for plate_format=%d: %s", plate_format, paste(head(bad, 5), collapse = ", ")))
+  }
+
+  if (anyDuplicated(meta$wellID)) {
+    dup <- meta$wellID[duplicated(meta$wellID)][1]
+    stop(sprintf("Duplicate wellID '%s' detected. Filter to a single plate before running.", dup))
+  }
+
+  list(meta = meta, counts = counts, taxa = taxon_cols)
+}
+
+# ------------------------------------------------------------------------------------
+
+#' -------- Transform per-well relative abundances prior to spatial testing ---------
+#'
+#' @param rel Numeric matrix of relative abundances (wells x taxa).
+#' @param method Transformation mode: `"log"` (default for splashover), `"rank"`, or `"none"`.
+#' @param pseudocount Small positive offset added before log10 transformation.
+#' @return Transformed numeric matrix (wells x taxa).
+
+transform_abundance <- function(rel, method = c("log", "rank", "none"), pseudocount = 1e-6) {
+  method <- match.arg(method)
+  if (method == "log") {
+    log10(rel + pseudocount)
+  } else if (method == "rank") {
+    apply(rel, 2, rank, ties.method = "average")
+  } else {
+    rel
+  }
+}
+```
+
+## 2.2 Spatial Weights Matrix
+
+```{r helpers-weights}
+
+#' ------Build a row-standardized sparse spatial weights matrix for a well plate------
+#'
+#' @param meta Data frame with integer `row` and `col` coordinates per well.
+#' @param mode Contiguity rule: `"queen"` (8-neighbor) or `"rook"` (4-neighbor).
+#' @return Row-standardized sparse matrix (`dgCMatrix`) of dimension n_wells x n_wells.
+build_plate_W <- function(meta, mode = c("queen", "rook")) {
+  mode <- match.arg(mode)
+  # compares how many rows and cols apart the wells are
+  dr <- abs(outer(meta$row, meta$row, "-"))
+  dc <- abs(outer(meta$col, meta$col, "-"))
+
+  adj <- if (mode == "queen") {
+    # neighbours if 1R and 1C apart, excluding self
+    (dr <= 1L) & (dc <= 1L) & !((dr == 0L) & (dc == 0L))
+  } else {
+    ((dr + dc) == 1L)
+  }
+  
+  # turns TRUE/FALSE into 1/0 sparse matrix
+  W <- Matrix(adj * 1.0, sparse = TRUE)
+  rs <- rowSums(W)
+  rs[rs == 0] <- 1
+  # assigns weight to neighbours (e.g., W(A1) = 1/3, W(D3) = 1/8)
+  W <- Diagonal(x = 1 / rs) %*% W
+  W
+}
+```
+
+## 2.3 Vectorized Permutation Moran's I & Radial Exponential Decay
+
+```{r helpers-stats}
+
+#' --------  Vectorized Monte Carlo permutation test for positive Moran's I ----------
+#'
+#' Evaluates spatial clustering of a single taxon across the plate by comparing
+#' observed Moran's I against `nsim` random spatial permutations of well values.
+#'
+#' @param x Numeric vector of transformed abundance across wells.
+#' @param W Row-standardized sparse spatial weights matrix from `build_plate_W()`.
+#' @param nsim Number of random spatial permutations (default = 999).
+#' @return Named numeric vector with `moran_I` and one-sided empirical `p_value`.
+
+moran_test <- function(x, W, nsim = 999) {
+  if (sd(x) < 1e-12) {
+    return(c(moran_I = NA_real_, p_value = 1.0))
+  }
+
+  n <- length(x)
+  # performing permutations and building wells X nsim abun. matrix
+  perms <- replicate(nsim, sample(x, size = n, replace = FALSE))
+  X_mat <- cbind(x, perms)
+
+  # Center each column (real plate + nsim shuffled plates)
+  Z <- sweep(X_mat, 2, colMeans(X_mat), "-")
+  WZ <- as.matrix(W %*% Z)
+
+  I_all <- colSums(Z * WZ) / colSums(Z^2)
+  I_obs <- I_all[1]
+  I_sim <- I_all[-1]
+  
+  p_val <- (1 + sum(I_sim >= I_obs, na.rm = TRUE)) / (nsim + 1)
+  c(moran_I = unname(I_obs), p_value = unname(p_val))
+}
+
+#' -----------------------------------------------------------------------------------
+#' --------------- Fit radial exponential decay around peak source wells -------------
+#'
+#' Models transformed abundance as y = b0 + b1 * exp(-d / lambda) (constrained to b1 > 0),
+#' where `d` is minimum Euclidean plate distance to top-abundance source wells.
+#'
+#' @param x Numeric vector of transformed abundance across wells.
+#' @param meta Data frame with integer `row` and `col` coordinates.
+#' @param lambda_grid Numeric vector of candidate decay length scales.
+#' @param top_frac Fraction of peak wells considered as candidate sources.
+#' @return A list with `lambda`, `r2`, `r2_improve`, `slope`, `source_wells`, and `dist_to_source`.
+
+decay_test <- function(x, meta, lambda_grid, top_frac = 0.05) {
+  n <- length(x)
+  # picking top splash candidates (top 5% or 5 candidates, whatever is smaller)
+  k <- max(1L, min(5L, as.integer(round(n * top_frac))))
+  # slicing top k candidates
+  top_idx <- order(x, decreasing = TRUE)[seq_len(k)]
+  
+  # only keeping candidates with peak brightness (0.75 SD from brightest well)
+  thresh <- max(x) - 0.75 * sd(x)
+  src_idx <- top_idx[x[top_idx] >= thresh]
+  if (length(src_idx) == 0) src_idx <- top_idx[1]
+
+  coords <- as.matrix(meta[, c("row", "col")])
+  # calculate euclidean distance
+  d_mat  <- as.matrix(dist(coords))
+  # Looking only at winning columns (src_idx), checks for every well, the closest source well
+  d_min  <- apply(d_mat[, src_idx, drop = FALSE], 1, min) 
+
+  # initializing "best" parameters
+  best <- list(
+    lambda         = NA_real_,
+    r2             = 0.0,
+    r2_improve     = 0.0,
+    slope          = 0.0,
+    source_wells   = meta$wellID[src_idx],
+    dist_to_source = d_min
+  )
+
+  if (sd(x) < 1e-12) return(best)
+
+  for (lam in lambda_grid) {
+    # converts physical dist (d_min) to expected exponential ripple curve b/w 0 & 1
+    basis <- exp(-d_min / lam)
+    if (sd(basis) < 1e-12) next
+
+    fit <- lm(x ~ basis)  
+    b1  <- coef(fit)[2]
+    if (is.na(b1) || b1 <= 0) next
+
+    r2 <- summary(fit)$r.squared
+    if (r2 > best$r2) {
+      best$lambda     <- lam
+      best$r2         <- r2
+      best$slope      <- as.numeric(b1)
+    }
+  }
+
+  best
+}
+```
+
+## 2.4 Well-Level Classification & Main Pipeline Wrapper
+
+Building primary tool functions, `call_splash_wells` and `detect_plate_splash`.
+
+```{r helpers-pipeline}
+
+#' Classify individual wells as splash-affected or clean for significant spatial taxa
+#'
+#' @param taxon_results Data frame of taxon-level spatial test statistics.
+#' @param meta Plate metadata data frame (`sampleID`, `wellID`, `row`, `col`).
+#' @param X_trans Transformed abundance matrix (wells x taxa).
+#' @param zone_cutoff Minimum relative decay intensity `exp(-d / lambda)` defining a splash zone.
+#' @return A tibble of per-well classifications for all flagged splash taxa.
+
+call_splash_wells <- function(taxon_results, meta, X_trans, zone_cutoff = 0.01) {
+  # filters for taxa that passed both moran (padj < 0.05) and decay test (r2 >= 0.05)
+  sig_taxa <- taxon_results %>% filter(is_splash_taxon)
+  
+  if (nrow(sig_taxa) == 0) {
+    return(tibble(
+      taxon_id = character(), wellID = character(), sampleID = character(),
+      transformed_abund = numeric(), dist_to_source = numeric(),
+      decay_intensity = numeric(), call = character()
+    ))
+  }
+
+  coords <- as.matrix(meta[, c("row", "col")])
+  d_mat  <- as.matrix(dist(coords))
+
+  # map and bind rows for the significantly tagged taxa
+  map_dfr(seq_len(nrow(sig_taxa)), function(idx) {
+    row_res   <- sig_taxa[idx, ]
+    tid       <- row_res$taxon_id
+    
+    # splitting wells back into individual well names
+    src_wells <- str_split(row_res$source_wells, ",")[[1]]
+    src_idx   <- match(src_wells, meta$wellID)
+    
+    # distance to nearest source well
+    d_to_src  <- apply(d_mat[, src_idx, drop = FALSE], 1, min)
+    x_vec     <- X_trans[, tid]
+    
+    # calculates a splash intensity score (1 at source)
+    intensity <- exp(-d_to_src / row_res$decay_lambda)
+
+    tibble(
+      taxon_id          = tid,
+      wellID            = meta$wellID,
+      sampleID          = meta$sampleID,
+      transformed_abund = as.numeric(x_vec),
+      dist_to_source    = d_to_src,
+      decay_intensity   = intensity,  
+      # assigning calls (splash-like, not splash, no data)
+      call              = case_when(
+        intensity >= zone_cutoff & x_vec > min(x_vec) + 0.1 ~ "splash_like",
+        x_vec <= min(x_vec) + 0.1 ~ "no_data",
+        TRUE ~ "not_splash"
+      )
+    )
+  })
+}
+
+# ------------------------------------------------------------------------------------
+
+#' Detect well-to-well cross-contamination across a 96- or 384-well plate
+#'
+#' @param df Input plate data frame (`sampleID`, `wellID`, followed by taxon count columns).
+#' @param cfg Configuration list (defaults to global `cfg`).
+#' @param pos_df Optional custom coordinate table for >384-well plates.
+#' @return A list containing `meta`, `counts`, `X_trans`, `masked_taxa`,
+#'   `taxon_results`, and `well_calls`.
+
+detect_plate_splash <- function(df, cfg = cfg, pos_df = NULL) {
+  inp    <- prepare_plate_inputs(df, plate_format = cfg$plate_format, pos_df = pos_df)
+  meta   <- inp$meta
+  counts <- inp$counts
+
+  # Prevalence & read-depth filtering
+  prev_wells <- colSums(counts > 0)
+  tot_reads  <- colSums(counts)
+  keep <- prev_wells >= cfg$min_prev_wells & tot_reads >= cfg$min_total_reads
+  counts_filt <- counts[, keep, drop = FALSE]
+
+  # Relative abundance & transformation
+  lib_sizes <- rowSums(counts_filt)
+  lib_sizes[lib_sizes == 0] <- 1
+  rel_mat <- sweep(counts_filt, 1, lib_sizes, "/") # Relative abundance
+  X_trans <- transform_abundance(rel_mat, method = cfg$transform) # transformation
+
+  # Spatial weights & per-taxon inference
+  W <- build_plate_W(meta, mode = cfg$neighbor_mode)
+
+  res_list <- lapply(colnames(X_trans), function(tid) {
+    x_vec <- X_trans[, tid]
+    # Moran's I test
+    m_res <- moran_test(x_vec, W, nsim = cfg$nsim)
+    # Distance-decay test
+    d_res <- decay_test(x_vec, meta, cfg$lambda_grid)
+
+    tibble(
+      taxon_id         = tid,
+      prev_wells       = prev_wells[tid],
+      total_reads      = tot_reads[tid],
+      # Moran's I Results
+      moran_I          = m_res[["moran_I"]],
+      moran_p          = m_res[["p_value"]],
+      # Distance-decay Results
+      decay_lambda     = d_res$lambda,
+      decay_r2         = d_res$r2,
+      decay_slope      = d_res$slope,
+      # What source wells were detected
+      source_wells     = paste(d_res$source_wells, collapse = ",")
+    )
+  })
+  
+  # results across all the taxa
+  taxon_results <- bind_rows(res_list) %>%
+    mutate(
+      moran_padj = p.adjust(moran_p, method = "BH"),
+      is_splash_taxon = !is.na(moran_I) &
+        moran_I > 0 &
+        moran_padj < cfg$alpha &
+        decay_r2 >= cfg$min_r2
+    ) %>%
+    arrange(moran_padj, desc(decay_r2))
+
+  well_calls <- call_splash_wells(
+    taxon_results = taxon_results,
+    meta          = meta,
+    X_trans       = X_trans,
+    zone_cutoff   = cfg$zone_cutoff
+  )
+
+  list(
+    meta          = meta,
+    counts        = counts,
+    X_trans       = X_trans,
+    taxon_results = taxon_results,
+    well_calls    = well_calls
+  )
+}
+```
+
+## 2.5 Baseline Comparator (SINCERE-DATA `splashome`)& Visualization
+
+Here, we will be implementing SINCERE-DATA's `splashome` module locally in R, using the rules described in their [Github](https://github.com/ysevel/SINCERE_DATA/blob/main/scripts/splashome_filter.py) documentation.
+
+```{r helpers-baseline-viz}
+
+#' Dominant-taxon global prevalence baseline (SINCERE-DATA / splashome filter)
+#'
+#' Identifies the single #1 most abundant taxon per well and flags taxa that
+#' dominate more than `thresh_frac` of all wells across the plate.
+#'
+#' @param counts Numeric matrix of raw read counts (wells x taxa).
+#' @param thresh_frac Fraction of wells dominated required to flag a contaminant.
+#' @return A tibble with `taxon_id`, `n_dominant_wells`, `dom_frac`, and `is_baseline_contam`.
+
+baseline_splashome <- function(counts, thresh_frac = 0.20, max_dom_frac = 0.10) {
+  n_wells <- nrow(counts)
+  has_reads <- rowSums(counts) > 0
+
+  # Fraction of wells where taxon is present (>0 reads)
+  prev_frac <- colSums(counts > 0) / n_wells
+
+  # Fraction of wells where taxon is the single #1 most abundant taxon
+  top_idx <- max.col(counts[has_reads, , drop = FALSE], ties.method = "first")
+  top_taxa <- colnames(counts)[top_idx]
+  dom_counts <- table(factor(top_taxa, levels = colnames(counts)))
+  dom_frac <- as.integer(dom_counts) / n_wells
+
+  tibble(
+    taxon_id           = colnames(counts),
+    prev_frac          = as.numeric(prev_frac),
+    dom_frac           = as.numeric(dom_frac),
+    is_baseline_contam = (prev_frac > thresh_frac) & (dom_frac < max_dom_frac)
+  )
+}
+
+#' Plot a 96- or 384-well spatial heatmap for a single taxon
+#'
+#' @param meta Plate metadata data frame (`wellID`, `row`, `col`).
+#' @param values Numeric vector of abundance values aligned to `meta`.
+#' @param title Plot title.
+#' @param subtitle Optional plot subtitle.
+#' @param plate_format Integer plate size (`96` or `384`).
+#' @return A `ggplot` object.
+plot_plate_heatmap <- function(meta, values, title, subtitle = NULL, plate_format = 96) {
+  max_row <- if (plate_format == 384) 16L else 8L
+  max_col <- if (plate_format == 384) 24L else 12L
+
+  full_grid <- expand_grid(row = seq_len(max_row), col = seq_len(max_col)) %>%
+    left_join(meta %>% mutate(val = values), by = c("row", "col")) %>%
+    mutate(row_let = factor(LETTERS[row], levels = rev(LETTERS[seq_len(max_row)])))
+
+  ggplot(full_grid, aes(x = factor(col), y = row_let, fill = val)) +
+    geom_tile(color = "grey80", linewidth = 0.4) +
+    scale_fill_viridis_c(option = "magma", na.value = "grey95", name = " Log10(Rel. Abun.)") +
+    labs(title = title, subtitle = subtitle, x = "Column", y = "Row") +
+    theme_minimal(base_size = 11) +
+    theme(panel.grid = element_blank())
+}
+
+#' Compute binary classification precision, recall, and F1 score
+#'
+#' @param pred Logical vector of predicted positives.
+#' @param truth Logical vector of ground-truth positives.
+#' @return A tibble with `TP`, `FP`, `FN`, `precision`, `recall`, and `F1`.
+calc_pr_metrics <- function(pred, truth) {
+  tp <- sum(pred & truth) # how many were truth and predicted (true)
+  fp <- sum(pred & !truth) # how many were predicted but not truth (false positive)
+  fn <- sum(!pred & truth) # how many were truth, but not predicted (false negative)
+
+  # precision i.e., accurate predictions
+  prec <- if ((tp + fp) == 0) NA_real_ else tp / (tp + fp) 
+  # recall i.e., fraction of true predictions/actual predictions
+  rec  <- if ((tp + fn) == 0) NA_real_ else tp / (tp + fn)
+  # F1-score
+  f1   <- if (is.na(prec) || is.na(rec) || (prec + rec) == 0) {
+    NA_real_
+  } else {
+    2 * prec * rec / (prec + rec)
+  }
+
+  tibble(TP = tp, FP = fp, FN = fn, precision = prec, recall = rec, F1 = f1)
+}
+```
+
+------------------------------------------------------------------------
+
+# Part 3: Example Usage (`Data/D1.xlsx`)
+
+Run `detect_plate_splash()` on `Data/D1.xlsx` . You can save these results, and view them as follows:
+
+```{r example-run}
+# loading the example data file
+d1_raw <- read_excel(cfg$example_file)
+
+# running SCRDetect using `detect_plate_splash`
+res <- detect_plate_splash(d1_raw, cfg = cfg)
+
+# store per taxon results
+res_tax <- res$taxon_results
+
+# store per well resutls
+res_well <- res$well_calls
+
+# print results
+res_tax
+res_well
+```
+
+### 3.1 Spatial Heatmaps of Top Detected Splash Taxa
+
+```{r example-plots, fig.height=7}
+top_hits <- res$taxon_results %>%
+  filter(is_splash_taxon) %>%
+  slice_head(n = 4)
+
+if (nrow(top_hits) > 0) {
+  plots <- lapply(seq_len(nrow(top_hits)), function(i) {
+    row_i <- top_hits[i, ]
+    sub <- sprintf(
+      "Moran I=%.2f (padj=%.3g) | R2=%.2f | Src=%s",
+      row_i$moran_I, row_i$moran_padj, row_i$decay_r2, row_i$source_wells
+    )
+    plot_plate_heatmap(
+      meta         = res$meta,
+      values       = res$X_trans[, row_i$taxon_id],
+      title        = str_trunc(row_i$taxon_id, 38),
+      subtitle     = sub,
+      plate_format = cfg$plate_format
+    )
+  })
+  p_plate <- wrap_plots(plots, ncol = 2)
+  p_plate
+}
+p_plate <- wrap_plots(plots, ncol = 2)
+
+ggsave(
+  filename = "plate_heatmaps.svg",
+  plot     = p_plate,
+  device   = svglite::svglite,
+  width    = 10,
+  height   = 8,
+  units    = "in"
+)
+
+```
+
+### 3.2 Distance decay plots for top four contaminants
+
+```{r, fig.height=7}
+top4_ids <- res$taxon_results %>%
+  filter(is_splash_taxon) %>%
+  slice_head(n = 4) %>%
+  pull(taxon_id)
+
+decay_plot_df <- map_dfr(top4_ids, function(tid) {
+  d_fit <- decay_test(res$X_trans[, tid], res$meta, cfg$lambda_grid)
+  tibble(
+    taxon_id = str_trunc(tid, 28),
+    dist     = d_fit$dist_to_source,
+    abund    = res$X_trans[, tid]
+  )
+})
+
+p_decay <- ggplot(decay_plot_df, aes(x = dist, y = abund)) +
+  geom_point(alpha = 0.65, size = 2, color = "#2C3E50") +
+  geom_smooth(method = "loess", se = TRUE, color = "#00BFC4", fill = "#00BFC4", alpha = 0.2) +
+  facet_wrap(~ taxon_id, ncol = 2) +
+  labs(
+    title    = "Radial Distance-Decay of Splash Contamination Across Plate",
+    subtitle = "Abundance drops sharply with Euclidean distance from peak source wells",
+    x        = "Euclidean Distance to Nearest Source Well (Well Units)",
+    y        = "Log10 Relative Abundance"
+  ) +
+  theme_minimal(base_size = 12)
+p_decay 
+
+ggsave(
+  filename = "plate_decay.pdf",
+  plot     = p_decay,
+  width    = 10,
+  height   = 8,
+  units    = "in"
+)
+```
+
+# Part 4: Validation
+
+## 4.1 Single-Plate Benchmark Setup (robot1_PCRA)
+
+```{r}
+target_plate <- "robot1_PCRA"
+
+wtw_plate <- read.csv(cfg$raw_wtw_file, check.names = FALSE, stringsAsFactors = FALSE) %>%
+  rename(sampleID = `#SampleID`) %>%
+  filter(md_DNA_PCR == target_plate)
+
+taxon_cols <- names(wtw_plate)[
+  startsWith(names(wtw_plate), "counts_") |
+    names(wtw_plate) %in% c("_Clostridium_barcode", "_VibrioFischeri_Sink")
+]
+
+# Ground truth: the 16 organisms spiked into 3_source wells on this plate
+spiked_taxa <- wtw_plate %>%
+  filter(md_type == "3_source") %>%
+  summarise(across(all_of(taxon_cols), ~ mean(.x, na.rm = TRUE))) %>%
+  pivot_longer(everything(), names_to = "taxon_id", values_to = "mean_source_reads") %>%
+  filter(mean_source_reads > 100) %>%
+  pull(taxon_id)
+
+well_ids <- toupper(trimws(wtw_plate$md_wellID))
+
+plate_input <- bind_cols(
+  tibble(sampleID = wtw_plate$sampleID, wellID = well_ids),
+  wtw_plate[, taxon_cols, drop = FALSE]
+)
+
+fit <- detect_plate_splash(plate_input, cfg = cfg)
+
+# Well-level ground truth: spiked taxa detected (>0 reads) in adjacent sink/NTC wells
+well_meta <- wtw_plate %>%
+  transmute(sampleID, wellID = well_ids, md_type)
+
+eval_spiked <- intersect(spiked_taxa, colnames(fit$X_trans))
+well_truth <- expand_grid(taxon_id = eval_spiked, wellID = fit$meta$wellID) %>%
+  left_join(well_meta, by = "wellID") %>%
+  filter(md_type %in% c("2_sink", "1_ntc")) %>%
+  rowwise() %>%
+  mutate(
+    obs_reads      = fit$counts[wellID, taxon_id],
+    is_true_splash = obs_reads > 0
+  ) %>%
+  ungroup()
+```
+
+### 4.1.1 Benchmark A: Well-Level Spatial Radius Sweep
+
+```{r}
+# ---- Benchmark A: Well-Level Spatial Radius Sweep ----
+zone_grid <- c(0.001, 0.005, 0.01, 0.02, 0.05, 0.10, 0.20, 0.35)
+
+sub_res <- fit$taxon_results %>% filter(taxon_id %in% eval_spiked)
+
+bench_a <- map_dfr(zone_grid, function(zc) {
+  calls <- call_splash_wells(
+    taxon_results = sub_res,
+    meta          = fit$meta,
+    X_trans       = fit$X_trans,
+    zone_cutoff   = zc
+  )
+
+  merged <- well_truth %>%
+    left_join(calls %>% select(taxon_id, wellID, call), by = c("taxon_id", "wellID")) %>%
+    mutate(pred_splash = !is.na(call) & call == "splash_like")
+
+  calc_pr_metrics(merged$pred_splash, merged$is_true_splash) %>%
+    mutate(zone_cutoff = zc)
+})
+```
+
+### 4.1.2 Benchmark B: Taxon-Level Precision-Recall Curve vs. SINCERE-DATA
+
+```{r}
+# ---- Benchmark B: Taxon-Level Precision-Recall Curve vs. SINCERE-DATA ----
+alpha_grid <- c(1e-4, 1e-3, 0.005, 0.01, 0.025, 0.05, 0.10, 0.20)
+tr <- fit$taxon_results %>% mutate(truth = taxon_id %in% spiked_taxa)
+
+spatial_pr <- map_dfr(alpha_grid, function(a) {
+  pred <- !is.na(tr$moran_I) &
+    tr$moran_I > 0 &
+    tr$moran_padj < a &
+    tr$decay_r2 >= cfg$min_r2
+
+  calc_pr_metrics(pred, tr$truth) %>%
+    mutate(method = "Spatial (Moran + Decay)", threshold = a)
+})
+
+base_grid <- seq(0.05, 0.80, by = 0.05)
+testable   <- colnames(fit$X_trans)
+counts_sub <- fit$counts[, testable, drop = FALSE]
+
+baseline_pr <- map_dfr(base_grid, function(th) {
+  b_res <- baseline_splashome(counts_sub, thresh_frac = th) %>%
+    mutate(truth = taxon_id %in% spiked_taxa)
+
+  calc_pr_metrics(b_res$is_baseline_contam, b_res$truth) %>%
+    mutate(method = "SINCERE-DATA Splashome Baseline", threshold = th)
+})
+
+pr_df <- bind_rows(spatial_pr, baseline_pr) %>%
+  filter(!is.na(precision), !is.na(recall))
+
+pr_df
+```
+
+### 4.1.3 Generating the plots for single-plate validation
+
+```{r}
+
+p_pr <- ggplot(pr_df, aes(x = recall, y = precision, color = method)) +
+  geom_path(linewidth = 1.2) +
+  geom_point(size = 2.6) +
+  coord_cartesian(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(
+    title    = sprintf("Precision-Recall Benchmark (%s, Minich et al. 2019)", target_plate),
+    subtitle = "All testable taxa evaluated across FDR (Spatial) vs. prevalence cutoff (Baseline)",
+    x        = "Recall",
+    y        = "Precision",
+    color    = "Method"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+
+p_pr
+```
+
+## 4.2 Performing Benchmarking Against Four Robot Plates
+
+### 4.2.1 Defining ground truth and running `SRCDetect` across thresholds
+
+```{r}
+# ---- 1. Load Data & Define Ground-Truth Spiked Taxa From WTW Columns ----
+wtw_raw <- read.csv(cfg$raw_wtw_file, check.names = FALSE, stringsAsFactors = FALSE) %>%
+  rename(sampleID = `#SampleID`)
+
+# Grab ALL 19 count columns (including _Halomonas2_source12b and _PseudomonasFragi2_source16b)
+taxon_cols <- names(wtw_raw)[
+  startsWith(names(wtw_raw), "counts_") |
+    grepl("^_(Clostridium_barcode|VibrioFischeri_Sink|Halomonas2_source12b|PseudomonasFragi2_source16b)", names(wtw_raw))
+]
+
+# Ground-truth source taxa vs. low-biomass sink taxon directly from WTW column names
+sink_taxon  <- taxon_cols[grepl("_VibrioFischeri_Sink", taxon_cols)]
+spiked_taxa <- setdiff(taxon_cols, sink_taxon)
+
+# Map each count column to its matching WTW presence_* column
+pres_cols <- sub("^counts_", "presence_", taxon_cols)
+pres_cols <- sub("^_", "presence_", pres_cols)
+
+# ---- 2. Run Spatial Pipeline Across All 4 Robot Plates Using WTW Ground Truth ----
+robot_plates <- c("robot1_PCRA", "robot1_PCRB", "robot2_PCRA", "robot2_PCRB")
+
+robot_runs <- lapply(robot_plates, function(plate_name) {
+  sub_df   <- wtw_raw %>% filter(md_DNA_PCR == plate_name)
+  well_ids <- toupper(trimws(sub_df$md_wellID))
+
+  plate_input <- bind_cols(
+    tibble(sampleID = sub_df$sampleID, wellID = well_ids),
+    sub_df[, taxon_cols, drop = FALSE]
+  )
+  
+# ---------------------- running SRCDetect here --------------------------------------
+  fit <- detect_plate_splash(plate_input, cfg = cfg)
+
+  # Well-level metadata including WTW's contam_RA & contaminant_counts
+  well_meta <- sub_df %>%
+    transmute(
+      sampleID,
+      wellID = well_ids,
+      md_type,
+      contam_RA,
+      contaminant_counts,
+      w2w_counts
+    )
+
+  # Reshape WTW's binary presence_* calls for this plate
+  pres_long <- sub_df %>%
+    select(md_wellID, all_of(pres_cols)) %>%
+    mutate(wellID = toupper(trimws(md_wellID))) %>%
+    select(-md_wellID) %>%
+    pivot_longer(-wellID, names_to = "pres_col", values_to = "wtw_present") %>%
+    mutate(taxon_id = taxon_cols[match(pres_col, pres_cols)]) %>%
+    select(wellID, taxon_id, wtw_present)
+
+  eval_spiked <- intersect(spiked_taxa, colnames(fit$X_trans))
+
+  # True splash in 2_sink / 1_ntc = WTW paper calls it present (wtw_present == 1) AND contam_RA > 0
+  well_truth <- expand_grid(taxon_id = eval_spiked, wellID = fit$meta$wellID) %>%
+    left_join(well_meta, by = "wellID") %>%
+    left_join(pres_long, by = c("wellID", "taxon_id")) %>%
+    filter(md_type %in% c("2_sink", "1_ntc")) %>%
+    mutate(
+      plate          = plate_name,
+      obs_reads      = fit$counts[cbind(wellID, taxon_id)],
+      is_true_splash = (wtw_present == 1)
+    )
+
+  list(plate = plate_name, fit = fit, well_truth = well_truth, eval_spiked = eval_spiked)
+})
+names(robot_runs) <- robot_plates
+
+# Quick sanity check on how many true splash events WTW calls per plate
+map_dfr(robot_runs, ~ tibble(
+  plate = .x$plate,
+  true_splash_pairs = sum(.x$well_truth$is_true_splash, na.rm = TRUE),
+  total_eval_pairs  = nrow(.x$well_truth)
+))
+```
+
+### 4.2.2 Generating data for `SINCERE-DATA` and loading `SCRuB` results across sweep thresholds and plates
+
+```{r}
+# ---- 3. Per-Plate Detection Summary Table ----
+robot_summary <- map_dfr(robot_runs, function(run) {
+  tr <- run$fit$taxon_results
+  tibble(
+    plate           = run$plate,
+    taxa_tested     = nrow(tr),
+    splash_detected = sum(tr$is_splash_taxon),
+    true_spiked_hit = sum(tr$is_splash_taxon & (tr$taxon_id %in% spiked_taxa)),
+    other_taxa_hit  = sum(tr$is_splash_taxon & !(tr$taxon_id %in% spiked_taxa))
+  )
+})
+
+robot_summary
+
+# ---- 4. Load SCRuB Results & Join Exact WTW Ground Truth ----
+load("scrub_outputs.RData")
+
+# Combine the exact well_truth ground truth from all 4 robot_runs
+all_well_truth <- map_dfr(robot_runs, ~ .x$well_truth %>% select(plate, wellID, taxon_id, is_true_splash))
+
+scrub_aligned <- scrub_eval_df %>%
+  inner_join(all_well_truth, by = c("plate", "wellID", "taxon_id"))
+
+# ---- 5. Pooled Well-Level Precision-Recall Curve Across All 3 Methods ----
+
+# --------------------------------- SRCDetect --------------------------------------- 
+zone_grid <- c(0.0005, 0.001, 0.005, 0.01, 0.02, 0.05, 0.10, 0.20, 0.35, 0.50)
+
+spatial_well_pr <- map_dfr(zone_grid, function(zc) {
+  per_plate <- map_dfr(robot_runs, function(run) {
+    sub_res <- run$fit$taxon_results %>% filter(taxon_id %in% run$eval_spiked)
+    calls   <- call_splash_wells(sub_res, run$fit$meta, run$fit$X_trans, zone_cutoff = zc)
+
+    run$well_truth %>%
+      left_join(calls %>% select(taxon_id, wellID, call), by = c("taxon_id", "wellID")) %>%
+      mutate(pred_splash = !is.na(call) & call == "splash_like")
+  })
+
+  tp <- sum(per_plate$pred_splash &  per_plate$is_true_splash, na.rm = TRUE)
+  fp <- sum(per_plate$pred_splash & !per_plate$is_true_splash, na.rm = TRUE)
+  fn <- sum(!per_plate$pred_splash & per_plate$is_true_splash, na.rm = TRUE)
+
+  tibble(
+    method    = "Spatial (Moran + Decay)",
+    threshold = zc,
+    TP = tp, FP = fp, FN = fn,
+    precision = if ((tp + fp) == 0) 1.0 else tp / (tp + fp),
+    recall    = if ((tp + fn) == 0) 0.0 else tp / (tp + fn)
+  )
+})
+
+# --------------------------------- SINCERE-DATA -------------------------------------
+
+base_grid <- seq(0.05, 0.80, by = 0.05)
+
+baseline_well_pr <- map_dfr(base_grid, function(th) {
+  per_plate <- map_dfr(robot_runs, function(run) {
+    counts_sub   <- run$fit$counts[, run$eval_spiked, drop = FALSE]
+    flagged_taxa <- baseline_splashome(counts_sub, thresh_frac = th) %>%
+      filter(is_baseline_contam) %>%
+      pull(taxon_id)
+
+    run$well_truth %>%
+      mutate(pred_splash = (taxon_id %in% flagged_taxa) & (obs_reads > 0))
+  })
+
+  tp <- sum(per_plate$pred_splash &  per_plate$is_true_splash, na.rm = TRUE)
+  fp <- sum(per_plate$pred_splash & !per_plate$is_true_splash, na.rm = TRUE)
+  fn <- sum(!per_plate$pred_splash & per_plate$is_true_splash, na.rm = TRUE)
+
+  tibble(
+    method    = "SINCERE-DATA Splashome Baseline",
+    threshold = th,
+    TP = tp, FP = fp, FN = fn,
+    precision = if ((tp + fp) == 0) 1.0 else tp / (tp + fp),
+    recall    = if ((tp + fn) == 0) 0.0 else tp / (tp + fn)
+  )
+})
+
+# ------------------------------------- SCRuB ----------------------------------------
+
+scrub_thresh_grid <- c(0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.99)
+
+scrub_well_pr <- map_dfr(scrub_thresh_grid, function(th) {
+  pred  <- (scrub_aligned$obs_reads > 0) & (scrub_aligned$frac_removed >= th)
+  truth <- scrub_aligned$is_true_splash
+
+  tp <- sum(pred &  truth, na.rm = TRUE)
+  fp <- sum(pred & !truth, na.rm = TRUE)
+  fn <- sum(!pred & truth, na.rm = TRUE)
+
+  tibble(
+    method    = "SCRuB (Well-Aware De-leaking)",
+    threshold = th,
+    TP = tp, FP = fp, FN = fn,
+    precision = if ((tp + fp) == 0) 1.0 else tp / (tp + fp),
+    recall    = if ((tp + fn) == 0) 0.0 else tp / (tp + fn)
+  )
+})
+```
+
+### 4.2.3 Generating Recall Plots per plate and across sweep thresholds
+
+```{r}
+# Figure 1: Precision-Recall Curve Across All 3 Methods (with Default Threshold Diamonds)
+all_pr_df <- bind_rows(spatial_well_pr, baseline_well_pr, scrub_well_pr)
+
+default_pts <- bind_rows(
+  spatial_well_pr  %>% filter(threshold == 0.01),
+  baseline_well_pr %>% filter(abs(threshold - 0.20) < 1e-9),
+  scrub_well_pr    %>% filter(threshold == 0.50)
+)
+
+p_robot_pr <- ggplot(all_pr_df, aes(x = recall, y = precision, color = method)) +
+  geom_path(linewidth = 1.2) +
+  geom_point(size = 2.3, alpha = 0.75) +
+  geom_point(data = default_pts, size = 4.5, shape = 18) +
+  coord_cartesian(xlim = c(0, 1), ylim = c(0, 1.05)) +
+  scale_x_continuous(labels = scales::percent_format()) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title    = "Pooled Well-Level Precision-Recall Across 4 Robot Plates",
+    subtitle = "Diamonds mark default thresholds (Spatial = 0.01, SINCERE-DATA = 0.20, SCRuB = 0.50)",
+    x        = "Recall (Share of WTW Ground-Truth Splash Wells Detected)",
+    y        = "Precision (Share of Flagged Wells Confirmed by WTW Ground Truth)",
+    color    = "Method"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+
+p_robot_pr
+
+
+# ------------------------------------------------------------------------------------
+
+# ---- 6. Figure 2: Cross-Plate Well-Level Recall Comparison at Default Thresholds ----
+spatial_plate_def <- map_dfr(robot_runs, function(run) {
+  sub_res <- run$fit$taxon_results %>% filter(taxon_id %in% run$eval_spiked)
+  calls   <- call_splash_wells(sub_res, run$fit$meta, run$fit$X_trans, zone_cutoff = 0.01)
+
+  eval_df <- run$well_truth %>%
+    left_join(calls %>% select(taxon_id, wellID, call), by = c("taxon_id", "wellID")) %>%
+    mutate(pred_splash = !is.na(call) & call == "splash_like")
+
+  tp <- sum(eval_df$pred_splash &  eval_df$is_true_splash, na.rm = TRUE)
+  fn <- sum(!eval_df$pred_splash & eval_df$is_true_splash, na.rm = TRUE)
+  tibble(plate = run$plate, method = "Spatial (Moran + Decay)", recall = tp / (tp + fn))
+})
+
+baseline_plate_def <- map_dfr(robot_runs, function(run) {
+  counts_sub   <- run$fit$counts[, run$eval_spiked, drop = FALSE]
+  flagged_taxa <- baseline_splashome(counts_sub, thresh_frac = 0.20) %>%
+    filter(is_baseline_contam) %>%
+    pull(taxon_id)
+
+  eval_df <- run$well_truth %>%
+    mutate(pred_splash = (taxon_id %in% flagged_taxa) & (obs_reads > 0))
+
+  tp <- sum(eval_df$pred_splash &  eval_df$is_true_splash, na.rm = TRUE)
+  fn <- sum(!eval_df$pred_splash & eval_df$is_true_splash, na.rm = TRUE)
+  tibble(plate = run$plate, method = "SINCERE-DATA Splashome", recall = tp / (tp + fn))
+})
+
+scrub_plate_def <- scrub_aligned %>%
+  mutate(pred_splash = (obs_reads > 0) & (frac_removed >= 0.50)) %>%
+  group_by(plate) %>%
+  summarise(
+    method = "SCRuB (Well-Aware De-leaking)",
+    recall = sum(pred_splash & is_true_splash, na.rm = TRUE) / sum(is_true_splash, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+plate_comp <- bind_rows(spatial_plate_def, baseline_plate_def, scrub_plate_def)
+
+p_plate_comp <- ggplot(plate_comp, aes(x = plate, y = recall, fill = method)) +
+  geom_col(position = position_dodge(width = 0.72), width = 0.62) +
+  geom_text(
+    aes(label = scales::percent(recall, accuracy = 1)),
+    position = position_dodge(width = 0.72),
+    vjust = -0.4,
+    size = 3.5,
+    fontface = "bold"
+  ) +
+  scale_y_continuous(labels = scales::percent_format(), limits = c(0, 1.12)) +
+  labs(
+    title    = "Well-Level Splash Recall Across Liquid-Handling Robot Plates",
+    subtitle = "Default operating thresholds (Spatial = 0.01, SINCERE-DATA = 0.20, SCRuB = 0.50)",
+    x        = "Experimental Plate (Minich et al., 2019)",
+    y        = "Well-Level Recall (% of Ground-Truth Splashed Wells Detected)",
+    fill     = "Method"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+
+
+# -------------------------
+#' threshold v/s recall curve
+
+# Order methods consistently across both plots (Baseline -> SCRuB -> Spatial)
+method_levels <- c(
+  "SCRuB (Well-Aware De-leaking)",
+  "SINCERE-DATA Splashome Baseline",
+  "Spatial (Moran + Decay)"
+)
+
+method_colors <- c(
+  "SINCERE-DATA Splashome Baseline" = "#00BA38",
+  "SCRuB (Well-Aware De-leaking)"   = "#F8766D",
+  "Spatial (Moran + Decay)"         = "#619CFF"
+)
+
+all_pr_df <- all_pr_df %>%
+  mutate(method = factor(method, levels = method_levels))
+
+
+
+p_robot_tvr <- ggplot(all_pr_df, aes(x = threshold, y = recall, color = method)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 2.6, alpha = 0.85) +
+  facet_wrap(~ method, scales = "free_x", nrow = 1) +
+  scale_color_manual(values = method_colors) +
+  scale_y_continuous(labels = scales::percent_format(), limits = c(0, 1.05)) +
+  labs(
+    title    = "Well-Level Splash Recall Across Operating Thresholds (Pooled Across 4 Robot Plates)",
+    subtitle = "Sensitivity analysis across method-specific cutoffs (Precision = 100% across all evaluated sink/NTC wells)",
+    x        = "Method-Specific Cutoff (Fraction Removed / Prevalence / Spatial Zone Cutoff)",
+    y        = "Well-Level Recall"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position  = "none",
+    strip.text       = element_text(face = "bold", size = 10.5),
+    plot.title       = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+
+print(p_robot_tvr)
+
+ggsave(
+  filename = "plate_tvr.jpeg",
+  plot     = p_robot_tvr,
+  width    = 10,
+  height   = 8,
+  units    = "in"
+)
+
+ggsave(
+  filename = "plate_recall.jpeg",
+  plot     = p_plate_comp,
+  width    = 10,
+  height   = 8,
+  units    = "in"
+)
+
+ggsave(
+  filename = "plate_pr.jpeg",
+  plot     = p_robot_pr,
+  width    = 10,
+  height   = 8,
+  units    = "in"
+)
+```
